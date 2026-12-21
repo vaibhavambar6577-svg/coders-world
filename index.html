@@ -1,0 +1,96 @@
+import http from "node:http";
+
+const PORT = process.env.PORT || 8787;
+
+async function fetchJson(url, timeoutMs = 8000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      headers: { "User-Agent": "AuraOSINT-Starter/1.0" },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function collectDomain(domain) {
+  const clean = domain.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0];
+  const [aRec, txtRec, crtRows] = await Promise.allSettled([
+    fetchJson(`https://dns.google/resolve?name=${encodeURIComponent(clean)}&type=A`),
+    fetchJson(`https://dns.google/resolve?name=${encodeURIComponent(clean)}&type=TXT`),
+    fetchJson(`https://crt.sh/?q=%25.${encodeURIComponent(clean)}&output=json`),
+  ]);
+
+  const certs = crtRows.status === "fulfilled" && Array.isArray(crtRows.value)
+    ? [...new Set(crtRows.value.flatMap((r) => String(r.name_value || "").split("\n")))]
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 50)
+    : [];
+
+  return {
+    target: clean,
+    collectedAt: new Date().toISOString(),
+    aRecords: aRec.status === "fulfilled" ? (aRec.value.Answer || []).map((x) => x.data) : [],
+    txtRecords: txtRec.status === "fulfilled" ? (txtRec.value.Answer || []).map((x) => x.data) : [],
+    subdomainsFromCerts: certs,
+    errors: {
+      a: aRec.status === "rejected" ? String(aRec.reason) : null,
+      txt: txtRec.status === "rejected" ? String(txtRec.reason) : null,
+      crt: crtRows.status === "rejected" ? String(crtRows.reason) : null,
+    },
+  };
+}
+
+const HTML = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AuraOSINT</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#090d16;color:#f1f5f9;margin:0;padding:16px}
+  .bar{display:flex;gap:8px;flex-wrap:wrap;max-width:900px}
+  input,button{padding:10px 12px;border-radius:8px;border:1px solid #334155;background:#111827;color:#fff}
+  button{background:#2563eb;border:none;font-weight:600;cursor:pointer}
+  pre{max-width:900px;background:#111827;border:1px solid #253248;padding:12px;border-radius:8px;overflow:auto;font-size:12.5px}
+</style></head><body>
+<h2>AuraOSINT — Public Infra Collector</h2>
+<div class="bar">
+  <input id="q" placeholder="example.com" value="example.com" style="flex:1;min-width:220px">
+  <button id="go">Run Pivot</button>
+  <button id="dl" style="background:#1e293b;border:1px solid #334155">Export JSON</button>
+</div>
+<pre id="out">Enter a domain and click Run Pivot.</pre>
+<script>
+  let last = null;
+  document.getElementById("go").onclick = async () => {
+    const q = document.getElementById("q").value.trim();
+    if (!q) return;
+    document.getElementById("out").textContent = "Collecting public records...";
+    const r = await fetch("/api/osint?q=" + encodeURIComponent(q));
+    last = await r.json();
+    document.getElementById("out").textContent = JSON.stringify(last, null, 2);
+  };
+  document.getElementById("dl").onclick = () => {
+    if (!last) return;
+    const a = Object.assign(document.createElement("a"), {
+      href: URL.createObjectURL(new Blob([JSON.stringify(last, null, 2)], { type: "application/json" })),
+      download: `${last.target || "osint"}_report.json`,
+    });
+    a.click();
+  };
+</script></body></html>`;
+
+http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  if (url.pathname === "/api/osint") {
+    const q = url.searchParams.get("q") || "";
+    const data = await collectDomain(q);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify(data, null, 2));
+  }
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  res.end(HTML);
+}).listen(PORT, "127.0.0.1", () => console.log(`http://127.0.0.1:${PORT}`));
